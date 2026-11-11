@@ -1,0 +1,1 @@
+#this file is meant to be in charge to load the data stored in data.json

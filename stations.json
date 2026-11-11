@@ -1,0 +1,8 @@
+{
+	"lines":{
+		"L1":{"name":"Linea 1", "color": "yellow"},
+		"L2":{"name":"Linea 2", "color": "green"},
+		"L3":{"name":"Linea 3", "color": "red"}
+	},
+	"stations"
+}
