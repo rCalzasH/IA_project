@@ -4,5 +4,7 @@
 		"L2":{"name":"Linea 2", "color": "green"},
 		"L3":{"name":"Linea 3", "color": "red"}
 	},
-	"stations"
+	"stations":{
+		
+	}
 }
