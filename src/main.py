@@ -1,12 +1,14 @@
-import tinkter as tk
-#here we need to still import the other files
+from pathlib import Path
+#help
+from algorihims import MetroGraph
+from ui import App
 
-#here starts the main function
+
 def main():
-	root = tk.Tk()
-	root.tittle("Route finder in Monterrey")
-	#smth to do here still dont know wtf to call from other files
-	root.mainloop()
-	#main
-	if __name__ = "__main__":
-		main()
+    json_path = Path(__file__).parent.parent / "stations.json"
+    metro = MetroGraph(json_path)
+    App(metro).mainloop()
+
+
+if __name__ == "__main__":
+    main()

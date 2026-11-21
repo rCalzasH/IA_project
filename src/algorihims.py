@@ -1,7 +1,11 @@
 #this is the file meant to manage the algorithims etc etc 
 import networkx as nx
-import jason
+import json 
 import math
+
+
+#overestimate the real cost, so SCALE <= min(travel_time / pixel_distance) over all edges
+SCALE = 0.01
 
 class MetroGraph:
 	#this is the builder method for MetroGraph class (i think the __init__ shit and all that staf
@@ -11,30 +15,28 @@ class MetroGraph:
 		self.graph = nx.Graph()
 		self.load_data(json_path)
 	#function that actually fulfills the graph
-	def load_data(json_path):
-		with open(self, json_path, 'r', encoding = 'utf-8') as f:
+	def load_data(self, json_path):
+		with open(json_path, 'r', encoding = 'utf-8') as f: 
 			data = json.load(f) #this is the json dictionary translated to python valid syntax, 
 			#stored in varaible data
-		#to do, the loop to fullfill the graph, still have to decide the structure of the json
-		for stations_id, info in data["stations"].items():
-			self.g.add_node(station_id, name = info["name"]) #there are things left to define yet 
-		#another example loop, we need to fullfull the jason and decide wheter we are using time or not 
+		for station_id, info in data["stations"].items():
+			self.graph.add_node(station_id, name = info["name"], coords = tuple(info["coords"]))
 		for conn in data["connections"]:
-			self.g.add_edge(con["from_station"], conn["to_station"], weight=conn["travel_time"])
+			self.graph.add_edge(conn["from_station"], conn["to_station"], weight=conn["travel_time"])
 	
 	#heuristics, still to  be reviewd depending on the json_format
 	def my_heuristic(self, node_a, node_b):
 		# h(n): NetworkX will automatically pass two station IDs here.
 		# We look up their (x, y) coordinates and calculate the straight-line distance.
-		x1, y1 = self.G.nodes[node_a]["coords"]
-		x2, y2 = self.G.nodes[node_b]["coords"]
-		return math.hypot(x2 - x1, y2 - y1)
+		x1, y1 = self.graph.nodes[node_a]["coords"] 
+		x2, y2 = self.graph.nodes[node_b]["coords"]
+		return math.hypot(x2 - x1, y2 - y1) * SCALE
 	#main algorithim
-	def calculate_a_star(self, start_id, goal_id, preferences):
+	def calculate_a_star(self, start_id, goal_id, preferences=None):
 		try:
 			# NetworkX does the heavy lifting for A*
 			path = nx.astar_path(
-				self.G, 
+				self.graph,
 				source=start_id, 
 				target=goal_id, 
 				heuristic=self.my_heuristic, 
@@ -44,3 +46,5 @@ class MetroGraph:
 		except nx.NetworkXNoPath:
 
 			return None # No route found 			
+
+		
