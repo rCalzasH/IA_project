@@ -1,0 +1,43 @@
+{
+  "_nota": "Horarios y frecuencias del metro. travel_time de los transbordos (stations.json) se usa cuando no se indica hora; con hora, el transbordo cuesta walk_time + intervalo de la línea de destino / 2, y al empezar el viaje se espera intervalo de la línea de origen / 2.",
+  "_fuentes": {
+    "cedhnl_informe": "CEDHNL, informe sobre las Líneas 1, 2 y 3 (feb. 2025), párr. 65-67: horario de 05:00 a 00:00; L1 cada 5,5 min en hora pico y 8 min en hora valle; L2 y L3 cada 7,5 min.",
+    "reglamento_bicis": "Milenio, '¿Puedes subir con bici o scooter en Metrorrey?' (2026): las bicicletas convencionales solo pueden entrar de lunes a sábado de 04:45 a 06:30, de 09:30 a 17:00 y de 20:00 a 00:00 para evitar las horas pico; domingos y festivos, libre. https://amp.milenio.com/comunidad/se-puede-subir-bici-scooter-metrorrey-requisitos-horarios-oficiales",
+    "telediario": "Telediario, horario del Metro de Monterrey: primer viaje a las 5:00 y fin del servicio en todas las líneas a las 24:00. https://www.telediario.mx/comunidad/horario-metro-monterrey-fines-de-semana-a-que-hora-abre-y-cierra",
+    "alternativa": "metromonterrey.com da intervalos mínimos de 4:12 (L1) y 4:00 (L2 y L3); se pueden usar como 'punta' si se prefiere."
+  },
+  "servicio": {
+    "apertura": "05:00",
+    "cierre": "24:00"
+  },
+  "hora_punta": {
+    "dias": [
+      "laborable",
+      "sabado"
+    ],
+    "franjas": [
+      [
+        "06:30",
+        "09:30"
+      ],
+      [
+        "17:00",
+        "20:00"
+      ]
+    ]
+  },
+  "intervalos_min": {
+    "L1": {
+      "punta": 5.5,
+      "valle": 8.0
+    },
+    "L2": {
+      "punta": 7.5,
+      "valle": 7.5
+    },
+    "L3": {
+      "punta": 7.5,
+      "valle": 7.5
+    }
+  }
+}

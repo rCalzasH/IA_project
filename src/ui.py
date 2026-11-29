@@ -1,152 +1,955 @@
-#this file is meant to manage the user interface
-import random
+"""Interfaz gráfica (tkinter) del planificador de rutas del Metrorrey."""
+
+import math
+import sys
 import tkinter as tk
-from tkinter import ttk, messagebox
+from datetime import datetime, timedelta, timezone
+from tkinter import ttk, font as tkfont
 
-import networkx as nx
+from rutas import (NIVELES, DIAS, Salida, hhmm, FueraDeServicio,
+                        EstacionCerrada)
 
-# colour by line prefix of the node id (L1_..., L2_..., L3_...)
-COLORS = {"L1": "#e6b800", "L2": "#2e9e44", "L3": "#d62828"}
+# Monterrey está en UTC-6 todo el año (México quitó el horario de verano en 2022)
+HORA_MONTERREY = timezone(timedelta(hours=-6))
+COLOR_INCIDENCIA = "#D62839"
+
+# ----------------------------------------------------------------- estilo
+AZUL = "#1B3A6B"            # azul corporativo de Metrorrey
+AZUL_HOVER = "#27508F"
+FONDO_PANEL = "#FFFFFF"
+FONDO_MAPA = "#F5F2EA"
+TEXTO = "#222222"
+TEXTO_SUAVE = "#6B6B6B"
+GRIS_LINEA = "#D9D4C7"
+
+COLORES = {"L1": "#F2A900", "L2": "#3BA935", "L3": "#E4572E"}
+COLORES_SUAVES = {"L1": "#F6DA94", "L2": "#B4DDB0", "L3": "#F3BBA9"}
+NOMBRE_LINEA = {"L1": "Línea 1", "L2": "Línea 2", "L3": "Línea 3"}
+COLOR_ORIGEN = "#2E9E5B"
+COLOR_DESTINO = "#D62839"
+
+KM_POR_GRADO = 111.32
+
+COLORES_ACC = {"si": "#2E9E5B", "parcial": "#E0A100", "no": "#D62839", "sin_datos": "#A0A0A0"}
+ESTADO_TRAYECTO = {
+    "si": ("♿  Trayecto accesible", "#2E9E5B"),
+    "limitado": ("♿  Accesible con limitaciones", "#C98F00"),
+    "no": ("♿  Trayecto no accesible", "#D62839"),
+}
+
+# Posición de la etiqueta de cada estación respecto a su punto:
+# (dx, dy, anchor, ángulo). Por defecto se elige según la orientación de la
+# línea; aquí se corrigen las que se solapan con otras.
+POS_ETIQUETA = {
+    # tramo horizontal de la L1: texto vertical, como en el plano oficial
+    "Edison": (0, 10, "e", 90),
+    "Central": (0, 10, "e", 90),
+    "Del Golfo": (0, -10, "w", 90),
+    "Parque Fundidora": (0, 10, "e", 90),
+    "Y Griega": (0, 10, "e", 90),
+    "Eloy Cavazos": (0, 10, "e", 90),
+    "Lerdo de Tejada": (0, 10, "e", 90),
+    "Exposición": (0, 10, "e", 90),
+    # estaciones de transbordo y extremos
+    "Cuauhtémoc": (-14, -13, "se", 0),
+    "Félix U. Gómez": (12, -9, "sw", 0),
+    "General I. Zaragoza": (0, 16, "n", 0),
+    "Padre Mier": (-10, 6, "ne", 0),
+    "Santa Lucía": (10, 6, "nw", 0),
+    "Hospital Metropolitano": (10, -6, "sw", 0),
+    "Talleres": (10, -2, "w", 0),
+    "Sendero": (10, 0, "w", 0),
+}
+
+
+def fmt(x, dec=1):
+    """Número con coma decimal."""
+    return f"{x:.{dec}f}".replace(".", ",")
+
+
+def elegir_fuente(raiz, preferidas):
+    disponibles = set(tkfont.families(raiz))
+    return next((f for f in preferidas if f in disponibles), "TkDefaultFont")
 
 
 class App(tk.Tk):
     def __init__(self, metro):
         super().__init__()
-        self.title("Route finder in Monterrey")
-        self.geometry("900x620")
+        # Factor de escala de la pantalla: 1 a 96 ppp, 1,25 o 1,5 con el escalado
+        # de Windows al 125 % o 150 %. Las letras ya crecen solas (van en puntos),
+        # así que todas las medidas en píxeles se multiplican por él con px().
+        self.k = max(1.0, self.winfo_fpixels("1i") / 96)
+        self.metro = metro
+        self.resultado = None
+        self.dijkstra = None
+        self.hover = None              # nombre de la estación bajo el ratón
+        self.pos = {}                  # nombre -> (x, y) en el lienzo
+        self.escala = 1.0              # píxeles por km
+        self.cerradas = set()          # nombres de estaciones cerradas
+        self.cortes = {}               # frozenset(ids) -> "A – B" (tramos cortados)
+        self.zoom = 1.0
+        self.pan = (0.0, 0.0)
+        self._arrastre = None          # estado del arrastre con el ratón
 
-        self.metro = metro          # MetroGraph instance
-        self.G = metro.graph        # the networkx graph inside it
-        self.path = []              # last computed route (list of node ids)
-        self.names = sorted({d["name"] for _, d in self.G.nodes(data=True)})
+        self.title("Metrorrey · Ruta óptima con A*")
+        # tamaño inicial proporcional a la escala, sin pasarse de la pantalla
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"{min(self.px(1280), sw - 40)}x{min(self.px(800), sh - 90)}")
+        self.minsize(min(self.px(1000), sw - 40), min(self.px(600), sh - 90))
+        self.configure(bg=FONDO_PANEL)
 
-        self.build_widgets()
-        self.draw_map()
+        familia = elegir_fuente(self, ["Segoe UI", "Helvetica Neue", "Arial", "DejaVu Sans"])
+        self.f_titulo = tkfont.Font(family=familia, size=20, weight="bold")
+        self.f_sub = tkfont.Font(family=familia, size=10)
+        self.f_normal = tkfont.Font(family=familia, size=10)
+        self.f_negrita = tkfont.Font(family=familia, size=10, weight="bold")
+        self.f_grande = tkfont.Font(family=familia, size=26, weight="bold")
+        self.f_peq = tkfont.Font(family=familia, size=9)
+        self.f_mapa = tkfont.Font(family=familia, size=8)
+        self.f_mapa_neg = tkfont.Font(family=familia, size=9, weight="bold")
+        self.f_badge = tkfont.Font(family=familia, size=9, weight="bold")
 
-    # ---------- layout ----------
-    def build_widgets(self):
-        bar = ttk.Frame(self)
-        bar.pack(fill="x", padx=8, pady=8)
+        self._estilos()
+        self._construir_panel()
+        self._construir_mapa()
+        self._mostrar_vacio()
+        self._ahora()
+        self._actualizar_incidencias()
 
-        ttk.Label(bar, text="Origen:").pack(side="left")
-        self.origin = ttk.Combobox(bar, values=self.names, state="readonly", width=22)
-        self.origin.pack(side="left", padx=(2, 10))
+    def px(self, n):
+        """Píxeles a 96 ppp -> píxeles en esta pantalla."""
+        return int(round(n * self.k))
 
-        ttk.Label(bar, text="Destino:").pack(side="left")
-        self.dest = ttk.Combobox(bar, values=self.names, state="readonly", width=22)
-        self.dest.pack(side="left", padx=(2, 10))
+    # ================================================================ estilos
+    def _estilos(self):
+        s = ttk.Style(self)
+        s.theme_use("clam")
+        s.configure(".", background=FONDO_PANEL, foreground=TEXTO, font=self.f_normal)
+        s.configure("TLabel", background=FONDO_PANEL)
+        s.configure("Suave.TLabel", foreground=TEXTO_SUAVE)
+        s.configure("Pequeña.TLabel", foreground=TEXTO_SUAVE, font=self.f_peq)
+        s.configure("Seccion.TLabel", foreground=TEXTO_SUAVE, font=self.f_negrita)
+        s.configure("Error.TLabel", foreground=COLOR_DESTINO)
+        s.configure("TCheckbutton", background=FONDO_PANEL)
+        s.configure("TRadiobutton", background=FONDO_PANEL)
+        s.configure("TCombobox", padding=6, arrowsize=14)
+        s.map("TCombobox", fieldbackground=[("readonly", "white")],
+              selectbackground=[("readonly", "white")],
+              selectforeground=[("readonly", TEXTO)])
+        s.configure("Primario.TButton", background=AZUL, foreground="white",
+                    font=self.f_negrita, padding=(12, 8), borderwidth=0)
+        s.map("Primario.TButton", background=[("active", AZUL_HOVER)])
+        s.configure("Secundario.TButton", padding=(12, 8))
+        s.configure("Icono.TButton", padding=(6, 4), font=self.f_negrita)
+        s.configure("Peq.TButton", padding=(8, 3), font=self.f_peq)
+        s.configure("TSpinbox", padding=5, arrowsize=12)
+        s.configure("Horizontal.TScale", background=FONDO_PANEL, troughcolor="#E4E1DA")
 
-        ttk.Button(bar, text="Calcular", command=self.calculate).pack(side="left", padx=2)
-        ttk.Button(bar, text="Intercambiar", command=self.swap).pack(side="left", padx=2)
-        ttk.Button(bar, text="Aleatoria", command=self.random_route).pack(side="left", padx=2)
-        ttk.Button(bar, text="Limpiar", command=self.clear).pack(side="left", padx=2)
+    # ================================================================== panel
+    def _construir_panel(self):
+        panel = ttk.Frame(self, padding=(self.px(22), self.px(16)), width=self.px(360))
+        panel.pack(side="left", fill="y")
+        panel.pack_propagate(False)
+        self.panel = panel
 
-        self.canvas = tk.Canvas(self, bg="white")
-        self.canvas.pack(fill="both", expand=True, padx=8)
-        self.canvas.bind("<Configure>", lambda e: self.draw_map())  # redraw on resize
+        cab = tk.Frame(panel, bg=FONDO_PANEL)
+        cab.pack(fill="x")
+        tk.Frame(cab, bg=AZUL, width=self.px(6), height=self.px(46)).pack(side="left", padx=(0, 10))
+        textos = tk.Frame(cab, bg=FONDO_PANEL)
+        textos.pack(side="left")
+        tk.Label(textos, text="Metrorrey", font=self.f_titulo, fg=AZUL,
+                 bg=FONDO_PANEL).pack(anchor="w")
+        tk.Label(textos, text="Planificador de rutas con A*", font=self.f_sub,
+                 fg=TEXTO_SUAVE, bg=FONDO_PANEL).pack(anchor="w")
 
-        self.result = tk.StringVar(value="Elige origen y destino.")
-        ttk.Label(self, textvariable=self.result, justify="left",
-                  wraplength=860).pack(fill="x", padx=8, pady=8)
+        ttk.Separator(panel).pack(fill="x", pady=10)
 
-    # ---------- helpers ----------
-    def nodes_for(self, name):
-        """All node ids with this name (transfer stations have one per line)."""
-        return [n for n, d in self.G.nodes(data=True) if d["name"] == name]
+        # --- origen / destino
+        nombres = self.metro.nombres()
+        sel = ttk.Frame(panel)
+        sel.pack(fill="x")
+        sel.columnconfigure(0, weight=1)
 
-    def to_canvas(self, coords, bounds, w, h, margin=40):
-        """Scale JSON coordinates so the whole map fits in the canvas."""
-        minx, miny, maxx, maxy = bounds
-        sx = (w - 2 * margin) / max(maxx - minx, 1)
-        sy = (h - 2 * margin) / max(maxy - miny, 1)
-        s = min(sx, sy)
-        return margin + (coords[0] - minx) * s, margin + (coords[1] - miny) * s
+        ttk.Label(sel, text="ORIGEN", style="Seccion.TLabel").grid(row=0, column=0, sticky="w")
+        self.cb_origen = ttk.Combobox(sel, values=nombres, state="readonly", font=self.f_normal)
+        self.cb_origen.grid(row=1, column=0, sticky="ew", pady=(2, 8))
 
-    # ---------- drawing ----------
-    def draw_map(self):
-        c = self.canvas
-        c.delete("all")
-        if self.G.number_of_nodes() == 0:
+        ttk.Label(sel, text="DESTINO", style="Seccion.TLabel").grid(row=2, column=0, sticky="w")
+        self.cb_destino = ttk.Combobox(sel, values=nombres, state="readonly", font=self.f_normal)
+        self.cb_destino.grid(row=3, column=0, sticky="ew", pady=(2, 0))
+
+        ttk.Button(sel, text="⇅", width=3, style="Icono.TButton",
+                   command=self.intercambiar).grid(row=1, column=1, padx=(8, 0), pady=(2, 8))
+        ttk.Button(sel, text="✕", width=3, style="Icono.TButton",
+                   command=self.limpiar).grid(row=3, column=1, padx=(8, 0), pady=(2, 0))
+
+        for cb in (self.cb_origen, self.cb_destino):
+            cb.bind("<<ComboboxSelected>>", lambda e: self._seleccion_cambiada())
+
+        # --- salida (día y hora)
+        ttk.Label(panel, text="CUÁNDO (HORA DE MONTERREY)", style="Seccion.TLabel").pack(
+            anchor="w", pady=(10, 0))
+        fm = ttk.Frame(panel)
+        fm.pack(fill="x", pady=(0, 2))
+        self.modo_hora = tk.StringVar(value="salida")
+        ttk.Radiobutton(fm, text="Salir a las", value="salida", variable=self.modo_hora,
+                        command=self._hora_cambiada).pack(side="left")
+        ttk.Radiobutton(fm, text="Llegar a las", value="llegada", variable=self.modo_hora,
+                        command=self._hora_cambiada).pack(side="left", padx=(16, 0))
+        fs = ttk.Frame(panel)
+        fs.pack(fill="x")
+        self.cb_dia = ttk.Combobox(fs, values=list(DIAS.values()), state="readonly",
+                                   width=15, font=self.f_normal)
+        self.cb_dia.pack(side="left")
+        self.cb_dia.bind("<<ComboboxSelected>>", lambda e: self._hora_cambiada())
+        self.sp_hora = ttk.Spinbox(fs, values=[hhmm(m) for m in range(0, 24 * 60, 15)],
+                                   width=6, wrap=True, font=self.f_normal,
+                                   command=self._hora_cambiada)
+        self.sp_hora.pack(side="left", padx=6)
+        self.sp_hora.bind("<Return>", lambda e: self._hora_cambiada())
+        self.sp_hora.bind("<FocusOut>", lambda e: self._hora_cambiada())
+        ttk.Button(fs, text="Ahora", style="Peq.TButton", command=self._ahora).pack(side="left")
+        self.lbl_periodo = ttk.Label(panel, text="", style="Pequeña.TLabel",
+                                     wraplength=self.px(310), justify="left")
+        self.lbl_periodo.pack(anchor="w", pady=(2, 0))
+
+        # --- preferencias
+        ttk.Label(panel, text="PREFERENCIAS", style="Seccion.TLabel").pack(anchor="w", pady=(10, 0))
+        self.penalizacion = tk.DoubleVar(value=0)
+        self.lbl_pen = ttk.Label(panel, text="")
+        self.lbl_pen.pack(anchor="w")
+        ttk.Scale(panel, from_=0, to=15, variable=self.penalizacion,
+                  command=lambda v: self._penalizacion_cambiada()).pack(fill="x", pady=(2, 0))
+        self._actualizar_lbl_pen()
+
+        casillas = ttk.Frame(panel)
+        casillas.pack(fill="x", pady=(6, 0))
+        self.modo_acc = tk.BooleanVar(value=False)
+        ttk.Checkbutton(casillas, text="♿ Movilidad reducida", variable=self.modo_acc,
+                        command=self._modo_acc_cambiado).pack(side="left")
+
+        # --- incidencias
+        fi = ttk.Frame(panel)
+        fi.pack(fill="x", pady=(6, 0))
+        self.btn_inc = ttk.Button(fi, text="Quitar", style="Peq.TButton",
+                                  command=self.quitar_incidencias)
+        self.lbl_inc = ttk.Label(fi, text="", style="Pequeña.TLabel", wraplength=self.px(260),
+                                 justify="left")
+        self.lbl_inc.pack(side="left", anchor="w")
+
+        self.lbl_error = ttk.Label(panel, text="", style="Error.TLabel", wraplength=self.px(310))
+        self.lbl_error.pack(anchor="w", pady=(4, 0))
+
+        ttk.Separator(panel).pack(fill="x", pady=(4, 8))
+
+        # --- resultados (con barra de desplazamiento si no caben)
+        cont = ttk.Frame(panel)
+        cont.pack(fill="both", expand=True)
+        self.res_canvas = tk.Canvas(cont, bg=FONDO_PANEL, highlightthickness=0)
+        self.res_sb = ttk.Scrollbar(cont, orient="vertical", command=self.res_canvas.yview)
+        self.res_canvas.configure(yscrollcommand=self.res_sb.set)
+        cont.columnconfigure(0, weight=1)
+        cont.rowconfigure(0, weight=1)
+        self.res_canvas.grid(row=0, column=0, sticky="nsew")
+        self.resultados = ttk.Frame(self.res_canvas)
+        self._res_win = self.res_canvas.create_window(0, 0, window=self.resultados, anchor="nw")
+        self.resultados.bind("<Configure>", lambda e: self._ajustar_scroll())
+        self.res_canvas.bind("<Configure>", lambda e: (
+            self.res_canvas.itemconfigure(self._res_win, width=e.width), self._ajustar_scroll()))
+        self.res_canvas.bind("<Enter>", lambda e: self.bind_all("<MouseWheel>", self._rueda))
+        self.res_canvas.bind("<Leave>", lambda e: self.unbind_all("<MouseWheel>"))
+
+    def _ajustar_scroll(self):
+        c = self.res_canvas
+        c.configure(scrollregion=c.bbox("all"))
+        visible = bool(self.res_sb.winfo_manager())
+        if self.resultados.winfo_reqheight() > c.winfo_height() > 1:
+            if not visible:
+                self.res_sb.grid(row=0, column=1, sticky="ns")
+        elif visible:
+            self.res_sb.grid_remove()
+            c.yview_moveto(0)
+
+    def _rueda(self, ev):
+        if self.res_sb.winfo_manager():
+            self.res_canvas.yview_scroll(int(-ev.delta / 120) or (-1 if ev.delta > 0 else 1), "units")
+
+    def _modo_acc_cambiado(self):
+        if self.resultado:
+            self.calcular()
+        else:
+            self.dibujar_mapa()
+
+    # ------------------------------------------------------------ hora
+    def _ahora(self):
+        ahora = datetime.now(HORA_MONTERREY)
+        dia = "laborable" if ahora.weekday() < 5 else "sabado" if ahora.weekday() == 5 else "domingo"
+        self.cb_dia.set(DIAS[dia])
+        self.sp_hora.set(f"{ahora.hour:02d}:{ahora.minute:02d}")
+        self._hora_cambiada()
+
+    def _salida(self):
+        """Salida elegida, o None si la hora no es válida."""
+        dia = next(k for k, v in DIAS.items() if v == self.cb_dia.get())
+        try:
+            h, m = (int(x) for x in self.sp_hora.get().strip().split(":"))
+            if not (0 <= h < 24 and 0 <= m < 60):
+                raise ValueError
+        except ValueError:
+            return None
+        return Salida(dia, h * 60 + m)
+
+    def _hora_cambiada(self):
+        sal = self._salida()
+        if sal is None:
+            self.lbl_periodo.configure(text="Escribe la hora como HH:MM (por ejemplo 08:30).")
             return
-        w, h = c.winfo_width(), c.winfo_height()
+        hor = self.metro.horarios
+        if self.modo_hora.get() == "llegada":
+            texto = "Se calcula a qué hora salir como muy tarde para llegar a tiempo."
+        elif not self.metro.en_servicio(sal):
+            serv = hor["servicio"]
+            texto = f"Fuera del horario de servicio ({serv['apertura']}–{serv['cierre']})."
+        else:
+            per = self.metro.periodo(sal)
+            l1 = fmt(self.metro.intervalo("L1", sal))
+            l2 = fmt(self.metro.intervalo("L2", sal))
+            texto = (f"{'Hora punta' if per == 'punta' else 'Hora valle'}: L1 cada {l1} min, "
+                     f"L2 y L3 cada {l2} min.")
+        self.lbl_periodo.configure(text=texto)
+        if self.cb_origen.get() and self.cb_destino.get():
+            self.calcular()
 
-        xs = [d["coords"][0] for _, d in self.G.nodes(data=True)]
-        ys = [d["coords"][1] for _, d in self.G.nodes(data=True)]
-        bounds = (min(xs), min(ys), max(xs), max(ys))
-        pos = {n: self.to_canvas(d["coords"], bounds, w, h)
-               for n, d in self.G.nodes(data=True)}
+    # ------------------------------------------------------ incidencias
+    def _actualizar_incidencias(self):
+        partes = []
+        if self.cerradas:
+            partes.append("Cerradas: " + ", ".join(sorted(self.cerradas)))
+        if self.cortes:
+            partes.append("Tramos cortados: " + "; ".join(sorted(self.cortes.values())))
+        if partes:
+            self.lbl_inc.configure(text="⚠ " + " · ".join(partes), foreground=COLOR_INCIDENCIA)
+            self.btn_inc.pack(side="right", anchor="n")
+        else:
+            self.lbl_inc.configure(text="Sin incidencias · clic derecho en el mapa para "
+                                   "añadirlas", foreground=TEXTO_SUAVE)
+            self.btn_inc.pack_forget()
 
-        # edges, coloured by line
-        for a, b in self.G.edges():
-            if self.G.nodes[a]["name"] == self.G.nodes[b]["name"]:
-                continue  # transfer link, same position
-            colour = COLORS.get(a.split("_")[0], "gray")
-            c.create_line(*pos[a], *pos[b], fill=colour, width=4)
+    def _incidencias_cambiadas(self):
+        self._actualizar_incidencias()
+        if self.cb_origen.get() and self.cb_destino.get():
+            self.calcular()
+        else:
+            self.dibujar_mapa()
 
-        # highlighted route
-        if len(self.path) > 1:
-            pts = [coord for n in self.path for coord in pos[n]]
-            c.create_line(*pts, fill="#1f4fd8", width=8, capstyle="round")
+    def alternar_estacion(self, nombre):
+        self.cerradas.symmetric_difference_update({nombre})
+        self._incidencias_cambiadas()
 
-        # stations and labels
-        for n, d in self.G.nodes(data=True):
-            x, y = pos[n]
-            c.create_oval(x - 6, y - 6, x + 6, y + 6, fill="white", outline="black", width=2)
-            c.create_text(x, y - 14, text=d["name"], font=("Arial", 8))
+    def alternar_tramo(self, clave, texto):
+        if clave in self.cortes:
+            del self.cortes[clave]
+        else:
+            self.cortes[clave] = texto
+        self._incidencias_cambiadas()
 
-    # ---------- button actions ----------
-    def calculate(self):
-        o, d = self.origin.get(), self.dest.get()
+    def quitar_incidencias(self):
+        self.cerradas.clear()
+        self.cortes.clear()
+        self._incidencias_cambiadas()
+
+    def _actualizar_lbl_pen(self):
+        v = round(self.penalizacion.get())
+        self.lbl_pen.configure(text=f"Penalización por transbordo: {v} min")
+
+    def _penalizacion_cambiada(self):
+        v = round(self.penalizacion.get())
+        if v != self.penalizacion.get():
+            self.penalizacion.set(v)          # la barra avanza de minuto en minuto
+        self._actualizar_lbl_pen()
+        if self.resultado:
+            self.calcular()
+
+    # ============================================================ resultados
+    def _limpiar_resultados(self):
+        for w in self.resultados.winfo_children():
+            w.destroy()
+
+    def _mostrar_vacio(self, con_ayuda=True):
+        self._limpiar_resultados()
+        if not con_ayuda:
+            return
+        ttk.Label(self.resultados, text="Elige origen y destino en los desplegables "
+                  "o haz clic sobre dos estaciones del mapa. Rueda del ratón: zoom; "
+                  "arrastrar: mover el mapa.",
+                  style="Suave.TLabel", wraplength=self.px(310), justify="left").pack(anchor="w")
+
+    def _mostrar_resultado(self):
+        self._limpiar_resultados()
+        r, dj = self.resultado, self.dijkstra
+        f = self.resultados
+
+        fila = ttk.Frame(f)
+        fila.pack(anchor="w", fill="x")
+        tk.Label(fila, text=fmt(r.minutos), font=self.f_grande, fg=AZUL,
+                 bg=FONDO_PANEL).pack(side="left")
+        tk.Label(fila, text=" min", font=self.f_sub, fg=TEXTO_SUAVE,
+                 bg=FONDO_PANEL).pack(side="left", anchor="s", pady=(0, 7))
+
+        paradas = len(r.estaciones) - 1
+        ttk.Label(f, text=f"{fmt(r.km, 2)} km  ·  {paradas} paradas  ·  "
+                  f"{r.transbordos} transbordo{'s' if r.transbordos != 1 else ''}"
+                  ).pack(anchor="w")
+        if r.salida is not None and r.llegada_pedida is not None:
+            tk.Label(f, text=f"Sal como muy tarde a las {hhmm(r.salida.minuto)}",
+                     font=self.f_negrita, fg=AZUL, bg=FONDO_PANEL).pack(anchor="w")
+            ttk.Label(f, text=f"Llegada {hhmm(r.llegada)} (querías llegar a las "
+                      f"{hhmm(r.llegada_pedida)})  ·  hora {r.periodo}", style="Suave.TLabel",
+                      wraplength=self.px(300), justify="left").pack(anchor="w")
+        elif r.salida is not None:
+            ttk.Label(f, text=f"Salida {hhmm(r.salida.minuto)}  ·  llegada {hhmm(r.llegada)}"
+                      f"  ·  hora {r.periodo}", style="Suave.TLabel", wraplength=self.px(300),
+                      justify="left").pack(anchor="w")
+            cierre = int(self.metro.horarios["servicio"]["cierre"].split(":")[0]) * 60
+            if r.llegada > cierre:
+                ttk.Label(f, text="⚠ Llegarías después del cierre: puede que no haya tren "
+                          "para todo el trayecto.", style="Error.TLabel",
+                          wraplength=self.px(300)).pack(anchor="w")
+        if self.penalizacion.get() > 0 and r.transbordos:
+            ttk.Label(f, text=f"Coste A* con penalización: {fmt(r.coste)} min",
+                      style="Suave.TLabel").pack(anchor="w")
+
+        ahorro = 100 * (1 - r.expandidos / dj.expandidos) if dj.expandidos else 0
+        ttk.Label(f, text=f"Nodos expandidos: A* {r.expandidos} · Dijkstra {dj.expandidos}"
+                  f" (−{fmt(ahorro, 0)} %)", style="Pequeña.TLabel").pack(anchor="w", pady=(2, 10))
+
+        if self.modo_acc.get():
+            estado, avisos = self.metro.evaluar_accesibilidad(r)
+            texto, color = ESTADO_TRAYECTO[estado]
+            tk.Label(f, text=texto, font=self.f_negrita, fg="white", bg=color,
+                     padx=8, pady=3).pack(anchor="w", pady=(0, 4))
+            for a in avisos:
+                tk.Label(f, text="• " + a, font=self.f_peq, fg=TEXTO_SUAVE, bg=FONDO_PANEL,
+                         justify="left", anchor="w", wraplength=self.px(280)).pack(anchor="w", fill="x")
+            tk.Frame(f, height=8, bg=FONDO_PANEL).pack()
+
+        ttk.Label(f, text="ITINERARIO", style="Seccion.TLabel").pack(anchor="w", pady=(0, 4))
+        for t in r.itinerario:
+            self._fila_itinerario(f, t)
+        self.after_idle(self._ajustar_scroll)
+
+    def _fila_itinerario(self, padre, t):
+        fila = tk.Frame(padre, bg=FONDO_PANEL)
+        fila.pack(fill="x", pady=2)
+        if t.tipo == "viaje":
+            tk.Label(fila, text=t.linea, font=self.f_badge, fg="white",
+                     bg=COLORES[t.linea], width=3, pady=2).pack(side="left", anchor="n")
+            txt = tk.Frame(fila, bg=FONDO_PANEL)
+            txt.pack(side="left", padx=8, fill="x")
+            tk.Label(txt, text=f"{t.desde}  →  {t.hasta}", font=self.f_negrita,
+                     bg=FONDO_PANEL, fg=TEXTO, anchor="w", justify="left",
+                     wraplength=self.px(245)).pack(anchor="w")
+            tk.Label(txt, text=f"Dir. {t.direccion}  ·  {t.paradas} "
+                     f"parada{'s' if t.paradas != 1 else ''}  ·  {fmt(t.minutos)} min",
+                     font=self.f_peq, bg=FONDO_PANEL, fg=TEXTO_SUAVE, anchor="w",
+                     justify="left", wraplength=self.px(250)).pack(anchor="w")
+        elif t.tipo == "espera":
+            tk.Label(fila, text="⏱", font=self.f_badge, fg=TEXTO_SUAVE,
+                     bg="#EEEEEE", width=3, pady=2).pack(side="left", anchor="n")
+            cada = fmt(self.metro.intervalo(t.linea, self.resultado.salida))
+            tk.Label(fila, text=f"Espera en {t.desde}  ·  {fmt(t.minutos)} min "
+                     f"(la {NOMBRE_LINEA[t.linea]} pasa cada {cada} min)", font=self.f_peq,
+                     bg=FONDO_PANEL, fg=TEXTO_SUAVE, anchor="w", justify="left",
+                     wraplength=self.px(245)).pack(side="left", padx=8)
+        elif t.tipo == "continua":
+            tk.Label(fila, text="↓", font=self.f_badge, fg=TEXTO_SUAVE,
+                     bg="#EEEEEE", width=3, pady=2).pack(side="left", anchor="n")
+            tk.Label(fila, text=f"En {t.desde} el tren sigue como {NOMBRE_LINEA[t.linea]}"
+                     "  ·  no hace falta bajar", font=self.f_peq,
+                     bg=FONDO_PANEL, fg=TEXTO_SUAVE, anchor="w", justify="left",
+                     wraplength=self.px(245)).pack(side="left", padx=8)
+        else:
+            tk.Label(fila, text="⇄", font=self.f_badge, fg=TEXTO_SUAVE,
+                     bg="#EEEEEE", width=3, pady=2).pack(side="left", anchor="n")
+            asc = self.metro.acc.get(t.desde, {}).get("ascensores_transbordo", 0)
+            extra = ""
+            if t.a_pie is not None:
+                extra = f" ({fmt(t.a_pie)} a pie + {fmt(t.espera)} de espera"
+                extra += f", con {asc} ascensor{'es' if asc > 1 else ''})" if (
+                    self.resultado.accesible and asc) else ")"
+            elif self.resultado.accesible and asc:
+                extra = f" (con {asc} ascensor{'es' if asc > 1 else ''})"
+            tk.Label(fila, text=f"Transbordo a la {NOMBRE_LINEA[t.linea]}"
+                     f"  ·  {fmt(t.minutos)} min{extra}", font=self.f_peq,
+                     bg=FONDO_PANEL, fg=TEXTO_SUAVE, anchor="w", justify="left",
+                     wraplength=self.px(245)).pack(side="left", padx=8)
+
+    # ================================================================ acciones
+    def _seleccion_cambiada(self):
+        self.lbl_error.configure(text="")
+        if self.cb_origen.get() and self.cb_destino.get():
+            self.calcular()
+        else:
+            self.resultado = None
+            self._mostrar_vacio()
+            self.dibujar_mapa()
+
+    def calcular(self):
+        o, d = self.cb_origen.get(), self.cb_destino.get()
+        self.lbl_error.configure(text="")
         if not o or not d:
-            messagebox.showwarning("Falta dato", "Elige origen y destino.")
+            self.lbl_error.configure(text="Elige una estación de origen y otra de destino.")
             return
         if o == d:
-            self.path = []
-            self.draw_map()
-            self.result.set("Origen y destino son la misma estación.")
+            self.resultado = None
+            self.lbl_error.configure(text="El origen y el destino son la misma estación.")
+            self._mostrar_vacio()
+            self.dibujar_mapa()
             return
+        pen = round(self.penalizacion.get())
+        opciones = {"accesible": self.modo_acc.get(), "salida": self._salida(),
+                    "cerradas": self.cerradas, "cortes": list(self.cortes)}
+        error = None
+        llegar = self.modo_hora.get() == "llegada" and opciones["salida"] is not None
+        try:
+            if llegar:
+                hora = opciones.pop("salida")
+                self.resultado = self.metro.llegando_a(o, d, hora, pen, **opciones)
+                opciones["salida"] = self.resultado.salida if self.resultado else None
+            else:
+                self.resultado = self.metro.a_estrella(o, d, pen, **opciones)
+            if self.resultado is None:
+                error = "No hay ninguna ruta posible con las incidencias marcadas."
+            else:
+                self.dijkstra = self.metro.dijkstra(o, d, pen, **opciones)
+        except FueraDeServicio as ex:
+            serv = self.metro.horarios["servicio"]
+            if llegar:
+                error = (f"Para llegar a esa hora habría que salir a las {ex}, antes de que "
+                         f"abra el metro ({serv['apertura']}).")
+            else:
+                error = (f"A esa hora no hay servicio: el metro funciona de "
+                         f"{serv['apertura']} a {serv['cierre']}.")
+        except EstacionCerrada as ex:
+            error = f"La estación {ex} está cerrada: elige otra o quita la incidencia."
+        if error:
+            self.resultado = None
+            self.lbl_error.configure(text=error)
+            self._mostrar_vacio(con_ayuda=False)
+        else:
+            self._mostrar_resultado()
+        self.dibujar_mapa()
 
-        # transfer stations have several nodes: try every combination, keep the cheapest
-        best = None
-        for s in self.nodes_for(o):
-            for g in self.nodes_for(d):
-                path = self.metro.calculate_a_star(s, g)
-                if path:
-                    cost = nx.path_weight(self.G, path, weight="weight")
-                    if best is None or cost < best[1]:
-                        best = (path, cost)
+    def intercambiar(self):
+        o, d = self.cb_origen.get(), self.cb_destino.get()
+        self.cb_origen.set(d)
+        self.cb_destino.set(o)
+        self._seleccion_cambiada()
 
-        if best is None:
-            self.path = []
-            self.draw_map()
-            self.result.set("No hay ruta entre esas estaciones.")
+    def limpiar(self):
+        self.cb_origen.set("")
+        self.cb_destino.set("")
+        self.resultado = None
+        self.lbl_error.configure(text="")
+        self._mostrar_vacio()
+        self.dibujar_mapa()
+
+    # ==================================================================== mapa
+    def _construir_mapa(self):
+        self.canvas = tk.Canvas(self, bg=FONDO_MAPA, highlightthickness=0)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas.bind("<Configure>", lambda e: self.dibujar_mapa())
+        self.canvas.bind("<Motion>", self._raton_movido)
+        self.canvas.bind("<Leave>", lambda e: self._set_hover(None))
+        # clic = elegir estación; arrastrar = mover el mapa
+        self.canvas.bind("<ButtonPress-1>", self._pulsar)
+        self.canvas.bind("<B1-Motion>", self._arrastrar)
+        self.canvas.bind("<ButtonRelease-1>", self._soltar)
+        # rueda = zoom (Windows/macOS: MouseWheel; Linux: botones 4 y 5)
+        self.canvas.bind("<MouseWheel>", lambda e: self._zoom_en(1.2 if e.delta > 0 else 1 / 1.2, e.x, e.y))
+        self.canvas.bind("<Button-4>", lambda e: self._zoom_en(1.2, e.x, e.y))
+        self.canvas.bind("<Button-5>", lambda e: self._zoom_en(1 / 1.2, e.x, e.y))
+        # clic derecho = menú de incidencias (en macOS el derecho es Button-2)
+        botones_derechos = ["<Button-3>"]
+        if sys.platform == "darwin":
+            botones_derechos += ["<Button-2>", "<Control-Button-1>"]
+        for b in botones_derechos:
+            self.canvas.bind(b, self._menu_contextual)
+        # botones de zoom dibujados en el lienzo
+        self.canvas.tag_bind("zoom_mas", "<Button-1>", lambda e: self._zoom_en(1.4))
+        self.canvas.tag_bind("zoom_menos", "<Button-1>", lambda e: self._zoom_en(1 / 1.4))
+        self.canvas.tag_bind("zoom_reset", "<Button-1>", lambda e: self._zoom_reset())
+
+    def _proyectar(self, w, h):
+        """Coordenadas (lat, lon) -> píxeles. Proyección equirectangular:
+        x = lon·cos(lat media), y = -lat, escalada para llenar el lienzo
+        manteniendo las proporciones."""
+        nodos = self.metro.nodos.values()
+        lat0 = math.radians(sum(n["coords"][0] for n in nodos) / len(nodos))
+        pts = {n["name"]: (n["coords"][1] * math.cos(lat0), -n["coords"][0]) for n in nodos}
+        xs = [p[0] for p in pts.values()]
+        ys = [p[1] for p in pts.values()]
+        m_izq, m_der, m_arr, m_aba = (m * self.k for m in (90, 150, 50, 70))
+        s = min((w - m_izq - m_der) / (max(xs) - min(xs)),
+                (h - m_arr - m_aba) / (max(ys) - min(ys)))
+        # centrar el dibujo en el espacio disponible
+        ox = m_izq + ((w - m_izq - m_der) - s * (max(xs) - min(xs))) / 2
+        oy = m_arr + ((h - m_arr - m_aba) - s * (max(ys) - min(ys))) / 2
+        # zoom y desplazamiento alrededor del centro del lienzo
+        cx, cy = w / 2, h / 2
+        z, (px, py) = self.zoom, self.pan
+        self.escala = s / KM_POR_GRADO * z
+        self.pos = {}
+        for nombre, (x, y) in pts.items():
+            bx, by = ox + (x - min(xs)) * s, oy + (y - min(ys)) * s
+            self.pos[nombre] = (cx + (bx - cx) * z + px, cy + (by - cy) * z + py)
+
+    def dibujar_mapa(self):
+        c = self.canvas
+        w, h = c.winfo_width(), c.winfo_height()
+        if w < 50 or h < 50:
             return
+        c.delete("all")
+        k = self.k
+        self._proyectar(w, h)
+        nodos = self.metro.nodos
+        r = self.resultado
+        hay_ruta = r is not None
 
-        self.path, cost = best
-        self.draw_map()
+        # --- líneas
+        for a, b, e in self.metro.aristas():
+            if e.transbordo:
+                continue
+            linea = nodos[a]["line"]
+            pa, pb = self.pos[nodos[a]["name"]], self.pos[nodos[b]["name"]]
+            color = COLORES_SUAVES[linea] if hay_ruta else COLORES[linea]
+            c.create_line(*pa, *pb, fill=color, width=7 * k, capstyle="round")
 
-        names = [self.G.nodes[n]["name"] for n in self.path]
-        transfers = sum(1 for a, b in zip(names, names[1:]) if a == b)
-        shown = [n for i, n in enumerate(names) if i == 0 or n != names[i - 1]]
-        self.result.set(f"Tiempo: {cost} min | Transbordos: {transfers} | "
-                        f"Estaciones: {len(shown)}\n" + " → ".join(shown))
+        if hay_ruta:
+            for a, b in zip(r.camino, r.camino[1:]):
+                if nodos[a]["name"] == nodos[b]["name"]:
+                    continue
+                pa, pb = self.pos[nodos[a]["name"]], self.pos[nodos[b]["name"]]
+                c.create_line(*pa, *pb, fill="white", width=15 * k, capstyle="round")
+            for a, b in zip(r.camino, r.camino[1:]):
+                if nodos[a]["name"] == nodos[b]["name"]:
+                    continue
+                pa, pb = self.pos[nodos[a]["name"]], self.pos[nodos[b]["name"]]
+                c.create_line(*pa, *pb, fill=COLORES[nodos[a]["line"]], width=10 * k,
+                              capstyle="round")
 
-    def swap(self):
-        o, d = self.origin.get(), self.dest.get()
-        self.origin.set(d)
-        self.dest.set(o)
-#fack my life i hate this shit 
-    def random_route(self):
-        if len(self.names) < 2:
+        # --- tramos cortados
+        for clave in self.cortes:
+            a, b = tuple(clave)
+            pa, pb = self.pos[nodos[a]["name"]], self.pos[nodos[b]["name"]]
+            c.create_line(*pa, *pb, fill=COLOR_INCIDENCIA, width=4 * k, dash=(6, 4))
+            mx, my = (pa[0] + pb[0]) / 2, (pa[1] + pb[1]) / 2
+            c.create_oval(mx - 9 * k, my - 9 * k, mx + 9 * k, my + 9 * k, fill="white",
+                          outline=COLOR_INCIDENCIA, width=2 * k)
+            c.create_text(mx, my, text="✕", fill=COLOR_INCIDENCIA, font=self.f_badge)
+
+        # --- estaciones
+        nombres_ruta = set(r.estaciones) if hay_ruta else set()
+        for nombre in self.metro.nombres():
+            x, y = self.pos[nombre]
+            lineas = self.metro.lineas_de(nombre)
+            transbordo = len(lineas) > 1
+            rad = (8 if transbordo else 5) * k
+            if nombre == self.hover:
+                rad += 2 * k
+            borde = "#333333" if transbordo else (
+                COLORES[lineas[0]] if not hay_ruta or nombre in nombres_ruta else "#BBBBBB")
+            relleno = "white"
+            if self.modo_acc.get():
+                relleno = COLORES_ACC[self.metro.nivel(nombre)]
+                if not transbordo:
+                    rad += k
+            if nombre in self.cerradas:
+                relleno, borde = "#C8C8C8", COLOR_INCIDENCIA
+            c.create_oval(x - rad, y - rad, x + rad, y + rad, fill=relleno,
+                          outline=borde, width=(3 if transbordo else 2.5) * k)
+            if nombre in self.cerradas:
+                a = rad + 3 * k
+                c.create_line(x - a, y - a, x + a, y + a, fill=COLOR_INCIDENCIA, width=2.5 * k)
+                c.create_line(x - a, y + a, x + a, y - a, fill=COLOR_INCIDENCIA, width=2.5 * k)
+            self._etiqueta(nombre, x, y, hay_ruta and nombre not in nombres_ruta,
+                           nombre in nombres_ruta or nombre == self.hover)
+
+        # --- origen y destino
+        for nombre, color, letra in ((self.cb_origen.get(), COLOR_ORIGEN, "A"),
+                                     (self.cb_destino.get(), COLOR_DESTINO, "B")):
+            if nombre in self.pos:
+                x, y = self.pos[nombre]
+                c.create_oval(x - 12 * k, y - 12 * k, x + 12 * k, y + 12 * k, fill=color,
+                              outline="white", width=3 * k)
+                c.create_text(x, y, text=letra, fill="white", font=self.f_badge)
+
+        self._leyenda(w, h)
+        self._escala_y_norte(w, h)
+        if self.hover:
+            self._tooltip(self.hover)
+
+    def _etiqueta(self, nombre, x, y, atenuada, resaltada):
+        dx, dy, anchor, ang = POS_ETIQUETA.get(nombre) or self._pos_por_defecto(nombre)
+        dx, dy = dx * self.k, dy * self.k
+        if nombre in (self.cb_origen.get(), self.cb_destino.get()):
+            # deja sitio al marcador A/B, que es más grande que la estación
+            m = 6 * self.k
+            dx += m if dx > 0 else -m if dx < 0 else 0
+            dy += m if dy > 0 else -m if dy < 0 else 0
+        color = "#B5B0A5" if atenuada else TEXTO
+        fuente = self.f_mapa_neg if resaltada else self.f_mapa
+        self.canvas.create_text(x + dx, y + dy, text=nombre, anchor=anchor,
+                                angle=ang, fill=color, font=fuente)
+
+    def _pos_por_defecto(self, nombre):
+        """Coloca la etiqueta según la orientación de la línea en esa estación:
+        en tramos horizontales, inclinada por encima; en tramos verticales, a un
+        lado (izquierda para L1 y L2, derecha para L3)."""
+        nid = self.metro.nodos_de(nombre)[0]
+        linea = self.metro.nodos[nid]["line"]
+        vecinos = [e.destino for e in self.metro.ady[nid] if not e.transbordo]
+        x, y = self.pos[nombre]
+        dx = sum(abs(self.pos[self.metro.nodos[v]["name"]][0] - x) for v in vecinos)
+        dy = sum(abs(self.pos[self.metro.nodos[v]["name"]][1] - y) for v in vecinos)
+        if dx > 1.3 * dy:
+            return (6, -8, "sw", 45)
+        if linea == "L3" or (linea == "L1" and self.metro.nodos[nid]["coords"][0] > 25.725):
+            return (10, 0, "w", 0)
+        return (-10, 0, "e", 0)
+
+    def _leyenda(self, w, h):
+        c, k = self.canvas, self.k
+        filas = [("linea", "L1"), ("linea", "L2"), ("linea", "L3"),
+                 ("transbordo", "Estación de transbordo"),
+                 ("origen", "Origen"), ("destino", "Destino")]
+        if self.cerradas or self.cortes:
+            filas.append(("incidencia", "Cerrado / cortado"))
+        alto = max(22 * k, self.f_mapa.metrics("linespace") + 8 * k)
+        textos = [NOMBRE_LINEA.get(t, t) for _, t in filas]
+        ancho = 52 * k + max(self.f_mapa.measure(t) for t in textos)
+        x0, y0 = 20 * k, h - 20 * k - alto * len(filas) - 16 * k
+        c.create_rectangle(x0, y0, x0 + ancho, h - 20 * k, fill="white", outline=GRIS_LINEA)
+        y = y0 + 8 * k + alto / 2
+        for (tipo, txt), texto in zip(filas, textos):
+            xi = x0 + 22 * k
+            if tipo == "linea":
+                c.create_line(xi - 10 * k, y, xi + 10 * k, y, fill=COLORES[txt], width=7 * k,
+                              capstyle="round")
+            elif tipo == "transbordo":
+                c.create_oval(xi - 7 * k, y - 7 * k, xi + 7 * k, y + 7 * k, fill="white",
+                              outline="#333333", width=3 * k)
+            elif tipo in ("origen", "destino"):
+                col = COLOR_ORIGEN if tipo == "origen" else COLOR_DESTINO
+                c.create_oval(xi - 8 * k, y - 8 * k, xi + 8 * k, y + 8 * k, fill=col,
+                              outline="white", width=2 * k)
+                c.create_text(xi, y, text="A" if tipo == "origen" else "B", fill="white",
+                              font=self.f_mapa_neg)
+            else:
+                c.create_line(xi - 10 * k, y, xi + 10 * k, y, fill=COLOR_INCIDENCIA,
+                              width=4 * k, dash=(6, 4))
+            c.create_text(xi + 20 * k, y, text=texto, anchor="w", font=self.f_mapa, fill=TEXTO)
+            y += alto
+
+        if self.modo_acc.get():
+            self._leyenda_accesibilidad()
+
+    def _leyenda_accesibilidad(self):
+        """Franja superior con los niveles de accesibilidad."""
+        c, k = self.canvas, self.k
+        x, y = 34 * k, 30 * k
+        ids = [c.create_text(x - 14 * k, y, text="♿", font=self.f_negrita, fill=AZUL, anchor="w")]
+        x += 10 * k
+        usados = {self.metro.nivel(n) for n in self.metro.nombres()}
+        for nivel in [n for n in ("si", "parcial", "no", "sin_datos") if n in usados]:
+            ids.append(c.create_oval(x, y - 6 * k, x + 12 * k, y + 6 * k, fill=COLORES_ACC[nivel],
+                                     outline="#555555", width=1.5 * k))
+            t = c.create_text(x + 18 * k, y, text=NIVELES[nivel], anchor="w",
+                              font=self.f_mapa, fill=TEXTO)
+            ids.append(t)
+            x = c.bbox(t)[2] + 16 * k
+        x0, y0, x1, y1 = c.bbox(*ids)
+        fondo = c.create_rectangle(x0 - 8 * k, y0 - 6 * k, x1 + 4 * k, y1 + 6 * k, fill="white",
+                                   outline=GRIS_LINEA)
+        c.tag_lower(fondo, ids[0])
+
+    def _escala_y_norte(self, w, h):
+        c, k = self.canvas, self.k
+        largo = 2 * self.escala                     # barra de 2 km
+        x1, y1 = w - 30 * k, h - 30 * k
+        c.create_line(x1 - largo, y1, x1, y1, width=3 * k, fill=TEXTO)
+        for xx in (x1 - largo, x1 - largo / 2, x1):
+            c.create_line(xx, y1 - 5 * k, xx, y1 + k, width=2 * k, fill=TEXTO)
+        c.create_text(x1 - largo / 2, y1 - 6 * k, text="2 km", anchor="s", font=self.f_mapa,
+                      fill=TEXTO)
+        # flecha del norte
+        nx, ny = w - 40 * k, 40 * k
+        c.create_polygon(nx, ny - 18 * k, nx - 8 * k, ny + 6 * k, nx, ny, nx + 8 * k, ny + 6 * k,
+                         fill=AZUL, outline=AZUL)
+        c.create_text(nx, ny + 10 * k, text="N", anchor="n", font=self.f_mapa_neg, fill=AZUL)
+        # botones de zoom
+        lado = max(28 * k, self.f_negrita.metrics("linespace") + 8 * k)
+        y0 = ny + 10 * k + self.f_mapa_neg.metrics("linespace") + 12 * k
+        for tag, txt in (("zoom_mas", "+"), ("zoom_menos", "−"), ("zoom_reset", "⤢")):
+            c.create_rectangle(nx - lado / 2, y0, nx + lado / 2, y0 + lado, fill="white",
+                               outline=GRIS_LINEA, tags=(tag, "boton"))
+            c.create_text(nx, y0 + lado / 2, text=txt, font=self.f_negrita, fill=AZUL,
+                          tags=(tag, "boton"))
+            y0 += lado + 4 * k
+        if self.zoom > 1:
+            c.create_text(nx, y0 + 4 * k, text=f"×{fmt(self.zoom)}", anchor="n",
+                          font=self.f_mapa, fill=TEXTO_SUAVE)
+
+    def _tooltip(self, nombre):
+        c = self.canvas
+        x, y = self.pos[nombre]
+        lineas = ", ".join(NOMBRE_LINEA[l] for l in self.metro.lineas_de(nombre))
+        accion = "origen" if (not self.cb_origen.get() or self.cb_destino.get()) else "destino"
+        nota = self.metro.nota(nombre).split(". ")[0]
+        acc = nota[:1].upper() + nota[1:] if nota else NIVELES[self.metro.nivel(nombre)]
+        estado = "\n⚠ Cerrada: el tren pasa sin parar" if nombre in self.cerradas else ""
+        texto = (f"{nombre}\n{lineas}{estado}\n♿ {acc}\nClic: elegir como {accion}"
+                 "\nClic derecho: cerrar o reabrir")
+        k = self.k
+        t = c.create_text(x + 18 * k, y + 18 * k, text=texto, anchor="nw", font=self.f_mapa,
+                          fill="white", width=260 * k)
+        bx = c.bbox(t)
+        # que no se salga del lienzo por la derecha ni por abajo
+        dx = min(0, c.winfo_width() - 10 * k - bx[2])
+        dy = min(0, c.winfo_height() - 10 * k - bx[3])
+        if dx or dy:
+            c.move(t, dx if dx == 0 else -(bx[2] - bx[0]) - 36 * k, dy)
+            bx = c.bbox(t)
+        fondo = c.create_rectangle(bx[0] - 8 * k, bx[1] - 6 * k, bx[2] + 8 * k, bx[3] + 6 * k,
+                                   fill=AZUL, outline="")
+        c.tag_lower(fondo, t)
+
+    # ================================================================== ratón
+    def _estacion_en(self, x, y, radio=14):
+        mejor, dist = None, radio * self.k
+        for nombre, (px, py) in self.pos.items():
+            d = math.hypot(px - x, py - y)
+            if d <= dist:
+                mejor, dist = nombre, d
+        return mejor
+
+    def _set_hover(self, nombre):
+        if nombre != self.hover:
+            self.hover = nombre
+            self.canvas.configure(cursor="hand2" if nombre else "")
+            self.dibujar_mapa()
+
+    def _raton_movido(self, ev):
+        self._set_hover(self._estacion_en(ev.x, ev.y))
+
+    def _tramo_en(self, x, y, umbral=7):
+        """Tramo (no transbordo) más cercano al punto: (clave, "A – B") o None."""
+        mejor, dist = None, umbral * self.k
+        for a, b, e in self.metro.aristas():
+            if e.transbordo:
+                continue
+            na, nb = self.metro.nodos[a]["name"], self.metro.nodos[b]["name"]
+            (x1, y1), (x2, y2) = self.pos[na], self.pos[nb]
+            dx, dy = x2 - x1, y2 - y1
+            t = max(0.0, min(1.0, ((x - x1) * dx + (y - y1) * dy) / (dx * dx + dy * dy or 1)))
+            d = math.hypot(x - (x1 + t * dx), y - (y1 + t * dy))
+            if d <= dist:
+                mejor, dist = (frozenset((a, b)), f"{na} – {nb}"), d
+        return mejor
+
+    def _menu_contextual(self, ev):
+        menu = tk.Menu(self, tearoff=0)
+        nombre = self._estacion_en(ev.x, ev.y)
+        if nombre:
+            if nombre in self.cerradas:
+                menu.add_command(label=f"Reabrir {nombre}",
+                                 command=lambda: self.alternar_estacion(nombre))
+            else:
+                menu.add_command(label=f"Cerrar {nombre} (el tren pasa sin parar)",
+                                 command=lambda: self.alternar_estacion(nombre))
+            menu.add_separator()
+            menu.add_command(label="Salir desde aquí", command=lambda: self._elegir(nombre, "origen"))
+            menu.add_command(label="Ir hasta aquí", command=lambda: self._elegir(nombre, "destino"))
+        else:
+            tramo = self._tramo_en(ev.x, ev.y)
+            if tramo:
+                clave, texto = tramo
+                verbo = "Restablecer" if clave in self.cortes else "Cortar"
+                menu.add_command(label=f"{verbo} el tramo {texto}",
+                                 command=lambda: self.alternar_tramo(clave, texto))
+        if self.cerradas or self.cortes:
+            if menu.index("end") is not None:
+                menu.add_separator()
+            menu.add_command(label="Quitar todas las incidencias", command=self.quitar_incidencias)
+        if menu.index("end") is None:
             return
-        o, d = random.sample(self.names, 2)
-        self.origin.set(o)
-        self.dest.set(d)
-        self.calculate()
+        try:
+            menu.tk_popup(ev.x_root, ev.y_root)
+        finally:
+            menu.grab_release()
 
-    def clear(self):
-        self.origin.set("")
-        self.dest.set("")
-        self.path = []
-        self.draw_map()
-        self.result.set("Elige origen y destino.")
+    def _elegir(self, nombre, papel):
+        (self.cb_origen if papel == "origen" else self.cb_destino).set(nombre)
+        self._seleccion_cambiada()
+
+    # ----------------------------------------------------------- zoom y arrastre
+    def _zoom_en(self, factor, mx=None, my=None):
+        """Amplía o reduce manteniendo fijo el punto (mx, my) del lienzo."""
+        w, h = self.canvas.winfo_width(), self.canvas.winfo_height()
+        cx, cy = w / 2, h / 2
+        if mx is None:
+            mx, my = cx, cy
+        nuevo = max(1.0, min(8.0, self.zoom * factor))
+        f = nuevo / self.zoom
+        if abs(f - 1) < 1e-9:
+            return
+        px, py = self.pan
+        self.pan = (mx - cx - f * (mx - cx - px), my - cy - f * (my - cy - py))
+        self.zoom = nuevo
+        if nuevo == 1.0:
+            self.pan = (0.0, 0.0)
+        self.dibujar_mapa()
+
+    def _zoom_reset(self):
+        self.zoom, self.pan = 1.0, (0.0, 0.0)
+        self.dibujar_mapa()
+
+    def _pulsar(self, ev):
+        if "boton" in self.canvas.gettags("current"):
+            self._arrastre = None             # lo gestiona el botón de zoom
+            return
+        self._arrastre = {"x": ev.x, "y": ev.y, "pan": self.pan, "movido": False}
+
+    def _arrastrar(self, ev):
+        a = self._arrastre
+        if a is None:
+            return
+        dx, dy = ev.x - a["x"], ev.y - a["y"]
+        if not a["movido"] and math.hypot(dx, dy) < 5 * self.k:
+            return                            # aún es un clic, no un arrastre
+        a["movido"] = True
+        self.hover = None
+        self.canvas.configure(cursor="fleur")
+        self.pan = (a["pan"][0] + dx, a["pan"][1] + dy)
+        self.dibujar_mapa()
+
+    def _soltar(self, ev):
+        a, self._arrastre = self._arrastre, None
+        if a is None:
+            return
+        if a["movido"]:
+            self.canvas.configure(cursor="")
+        else:
+            self._clic(ev)
+
+    def _clic(self, ev):
+        nombre = self._estacion_en(ev.x, ev.y)
+        if not nombre:
+            return
+        # primer clic: origen; segundo: destino; un tercero empieza de nuevo
+        if not self.cb_origen.get() or self.cb_destino.get():
+            self.cb_origen.set(nombre)
+            self.cb_destino.set("")
+        else:
+            self.cb_destino.set(nombre)
+        self._seleccion_cambiada()
