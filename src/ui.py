@@ -1,6 +1,7 @@
 """Interfaz gráfica (tkinter) del planificador de rutas del Metrorrey."""
 
 import math
+import time
 import sys
 import tkinter as tk
 from datetime import datetime, timedelta, timezone
@@ -29,6 +30,8 @@ COLOR_ORIGEN = "#2E9E5B"
 COLOR_DESTINO = "#D62839"
 
 KM_POR_GRADO = 111.32
+# Tipografías para los desplegables, por orden de preferencia (se usa la primera instalada)
+FUENTE_DESPLEGABLES = ["Ubuntu Sans", "Ubuntu", "DejaVu Sans"]
 
 COLORES_ACC = {"si": "#2E9E5B", "parcial": "#E0A100", "no": "#D62839", "sin_datos": "#A0A0A0"}
 ESTADO_TRAYECTO = {
@@ -71,6 +74,230 @@ def elegir_fuente(raiz, preferidas):
     disponibles = set(tkfont.families(raiz))
     return next((f for f in preferidas if f in disponibles), "TkDefaultFont")
 
+def puntos_pildora(x1, y1, x2, y2):
+    """Puntos de un rectángulo con extremos semicirculares (se dibuja con smooth=True)."""
+    r = (y2 - y1) / 2
+    return [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+            x2, y1 + r, x2, y2 - r, x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2,
+            x1 + r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r,
+            x1, y1 + r, x1, y1]
+
+class BotonRedondo(tk.Canvas):
+    """Botón con forma de píldora, dibujado sobre un Canvas."""
+
+    def __init__(self, padre, texto, comando, fuente, k=1.0, bg=AZUL, fg="white",
+                 hover=AZUL_HOVER, fondo=FONDO_PANEL, padx=18, pady=9, ancho_min=0):
+        px = lambda n: int(round(n * k))
+        ancho = max(fuente.measure(texto) + 2 * px(padx), ancho_min)
+        alto = fuente.metrics("linespace") + 2 * px(pady)
+        super().__init__(padre, width=ancho, height=alto, bg=fondo,
+                         highlightthickness=0, cursor="hand2")
+        self.ancho, self.alto = ancho, alto
+        self.texto, self.fuente, self.comando = texto, fuente, comando
+        self.bg, self.fg, self.hover = bg, fg, hover
+        self._encima = False
+        self._dibujar()
+        self.bind("<Enter>", lambda e: self._set_encima(True))
+        self.bind("<Leave>", lambda e: self._set_encima(False))
+        self.bind("<ButtonRelease-1>", self._soltar)
+
+    def _dibujar(self):
+        self.delete("all")
+        x1, y1, x2, y2 = 1, 1, self.ancho - 1, self.alto - 1
+        r = (y2 - y1) / 2                      # radio = media altura -> extremos semicirculares
+        pts = [x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+               x2, y1 + r, x2, y2 - r, x2, y2 - r, x2, y2, x2 - r, y2, x2 - r, y2,
+               x1 + r, y2, x1 + r, y2, x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r,
+               x1, y1 + r, x1, y1]
+        color = self.hover if self._encima else self.bg
+        self.create_polygon(pts, smooth=True, fill=color, outline=color)
+        self.create_text(self.ancho / 2, self.alto / 2, text=self.texto,
+                         font=self.fuente, fill=self.fg)
+
+    def _set_encima(self, valor):
+        self._encima = valor
+        self._dibujar()
+
+    def _soltar(self, ev):
+        # solo cuenta como clic si sueltas el ratón todavía encima del botón
+        if 0 <= ev.x <= self.ancho and 0 <= ev.y <= self.alto:
+            self.comando()
+
+    def colorear(self, bg, hover, fg):
+        """Cambia los colores (lo usa el botón de movilidad reducida al activarse)."""
+        self.bg, self.hover, self.fg = bg, hover, fg
+        self._dibujar()
+
+class ScrollRedondo(tk.Canvas):
+    """Barra de desplazamiento fina: carril y control con extremos redondeados."""
+
+    def __init__(self, padre, comando, ancho=14, fondo="white",
+                 color="#C9C4B8", color_hover=AZUL):
+        super().__init__(padre, width=ancho, bg=fondo, highlightthickness=0)
+        self.comando, self.ancho = comando, ancho
+        self.color, self.color_hover = color, color_hover
+        self.lo, self.hi = 0.0, 1.0       # parte visible de la lista (0 a 1)
+        self._encima = False
+        self._offset = None               # dónde agarraste el control al arrastrar
+        self.bind("<Configure>", lambda e: self._dibujar())
+        self.bind("<Enter>", lambda e: self._set_encima(True))
+        self.bind("<Leave>", lambda e: self._set_encima(False))
+        self.bind("<ButtonPress-1>", self._pulsar)
+        self.bind("<B1-Motion>", self._mover)
+
+    def set(self, lo, hi):
+        """La llama el Listbox cada vez que se desplaza (yscrollcommand)."""
+        self.lo, self.hi = float(lo), float(hi)
+        self._dibujar()
+
+    def _medidas(self):
+        margen = 3
+        util = max(1, self.winfo_height() - 2 * margen)    # alto del carril
+        visible = self.hi - self.lo
+        largo = max(24, visible * util)                    # largo del control (mínimo 24 px)
+        y1 = margen + (self.lo / (1 - visible)) * (util - largo) if visible < 1 else margen
+        return margen, util, visible, largo, y1
+
+    def _dibujar(self):
+        self.delete("all")
+        margen, util, visible, largo, y1 = self._medidas()
+        x, g = self.ancho / 2, self.ancho - 6              # g = grosor de la barra
+        r = g / 2
+        # carril: línea gruesa con puntas redondas = píldora
+        self.create_line(x, margen + r, x, margen + util - r, width=g,
+                         capstyle="round", fill="#EFEDE6")
+        if visible < 1:
+            self.create_line(x, y1 + r, x, y1 + largo - r, width=g, capstyle="round",
+                             fill=self.color_hover if self._encima else self.color)
+
+    def _set_encima(self, valor):
+        self._encima = valor
+        self._dibujar()
+
+    def _pulsar(self, ev):
+        margen, util, visible, largo, y1 = self._medidas()
+        if y1 <= ev.y <= y1 + largo:
+            self._offset = ev.y - y1                       # agarras el control
+        else:
+            self._offset = largo / 2                       # clic en el carril: salta ahí
+            self._mover(ev)
+
+    def _mover(self, ev):
+        margen, util, visible, largo, y1 = self._medidas()
+        if self._offset is None or visible >= 1:
+            return
+        nuevo = min(max(ev.y - self._offset, margen), margen + util - largo)
+        self.comando("moveto", (nuevo - margen) / (util - largo) * (1 - visible))
+class ComboRedondo(tk.Canvas):
+    """Desplegable con forma de píldora. Imita a ttk.Combobox: get(), set() y el
+    evento <<ComboboxSelected>>, para no tener que tocar el resto del código."""
+    
+    def __init__(self, padre, valores, fuente, k=1.0, placeholder="", fondo=FONDO_PANEL,
+                 ancho=0, padx=18, pady=9, filas=8):
+        px = lambda n: int(round(n * k))
+        alto = fuente.metrics("linespace") + 2 * px(pady)
+        ancho = ancho or px(120)
+        super().__init__(padre, width=ancho, height=alto, bg=fondo,
+                         highlightthickness=0, cursor="hand2")
+        self.ancho, self.alto = ancho, alto
+        self.valores, self.fuente, self.placeholder = list(valores), fuente, placeholder
+        self.padx, self.filas = px(padx), filas
+        self.k = k
+        self.valor = ""
+        self._encima = False
+        self._lista = None          # la ventanita con las opciones, si está abierta
+        self._id_cierre = None
+        self._t_cierre = 0.0
+        self._dibujar()
+        self.bind("<Configure>", self._redimensionar)
+        self.bind("<Enter>", lambda e: self._set_encima(True))
+        self.bind("<Leave>", lambda e: self._set_encima(False))
+        self.bind("<ButtonRelease-1>", self._abrir)
+
+    # --- API compatible con ttk.Combobox
+    def get(self):
+        return self.valor
+
+    def set(self, valor):
+        self.valor = valor
+        self._dibujar()
+
+    # --- dibujo
+    def _redimensionar(self, ev):
+        self.ancho = ev.width           # el grid lo estira: nos adaptamos al ancho real
+        self._dibujar()
+
+    def _dibujar(self):
+        self.delete("all")
+        w, h = self.ancho, self.alto
+        color = "#D4D0C6" if self._encima else "#E4E1DA"
+        self.create_polygon(puntos_pildora(1, 1, w - 1, h - 1), smooth=True,
+                            fill=color, outline=color)
+        texto = self.valor or self.placeholder
+        self.create_text(self.padx, h / 2, text=texto, anchor="w", font=self.fuente,
+                         fill=TEXTO if self.valor else TEXTO_SUAVE)
+        self.create_text(w - self.padx, h / 2, text="▾", anchor="e", font=self.fuente, fill=AZUL)
+
+    def _set_encima(self, valor):
+        self._encima = valor
+        self._dibujar()
+
+    # --- lista de opciones
+    def _abrir(self, ev):
+        if not (0 <= ev.x <= self.ancho and 0 <= ev.y <= self.alto):
+            return
+        # si acabamos de cerrarla con este mismo clic, no la reabrimos
+        if self._lista is not None or time.monotonic() - self._t_cierre < 0.3:
+            return
+        top = tk.Toplevel(self)
+        top.overrideredirect(True)      # ventana sin barra de título
+        marco = tk.Frame(top, bg=AZUL, padx=1, pady=1)   # borde azul de 1 px
+        marco.pack(fill="both", expand=True)
+        lb = tk.Listbox(marco, font=self.fuente, height=min(len(self.valores), self.filas),
+                        activestyle="none", bg="white", fg=TEXTO, borderwidth=0,
+                        highlightthickness=0, selectbackground=AZUL,
+                        selectforeground="white", exportselection=False)
+        for v in self.valores:
+            lb.insert("end", v)
+        lb.pack(side="left", fill="both", expand=True)
+        if len(self.valores) > self.filas:
+            sb = ScrollRedondo(marco, lb.yview, ancho=int(round(14 * self.k)))
+            lb.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+        if self.valor in self.valores:
+            i = self.valores.index(self.valor)
+            lb.selection_set(i)
+        else:
+            # valor que no está en la lista (p. ej. "11:51" tras pulsar Ahora): primera opción posterior
+            i = next((j for j, v in enumerate(self.valores) if v >= self.valor), 0)
+        lb.yview(max(0, i - 3))     # deja la opción a la vista, con tres de margen por encima
+        # resaltar la opción bajo el ratón y elegir al soltar el clic
+        lb.bind("<Motion>", lambda e: (lb.selection_clear(0, "end"),
+                                       lb.selection_set(lb.nearest(e.y))))
+        lb.bind("<ButtonRelease-1>", lambda e: self._elegir(lb.nearest(e.y)))
+        top.bind("<Escape>", lambda e: self._cerrar())
+        top.update_idletasks()
+        x, y = self.winfo_rootx(), self.winfo_rooty() + self.alto + 2
+        top.geometry(f"{self.ancho}x{top.winfo_reqheight()}+{x}+{y}")
+        self._lista = top
+        # un clic en cualquier otro sitio de la ventana principal cierra la lista
+        self._id_cierre = self.winfo_toplevel().bind("<ButtonPress-1>",
+                                                     lambda e: self._cerrar(), add="+")
+
+    def _elegir(self, indice):
+        if 0 <= indice < len(self.valores):
+            self.set(self.valores[indice])
+            self._cerrar()
+            self.event_generate("<<ComboboxSelected>>")
+
+    def _cerrar(self):
+        if self._lista is not None:
+            self._lista.destroy()
+            self._lista = None
+            self._t_cierre = time.monotonic()
+            if self._id_cierre:
+                self.winfo_toplevel().unbind("<ButtonPress-1>", self._id_cierre)
+                self._id_cierre = None
 
 class App(tk.Tk):
     def __init__(self, metro):
@@ -99,12 +326,18 @@ class App(tk.Tk):
         self.configure(bg=FONDO_PANEL)
 
         familia = elegir_fuente(self, ["Segoe UI", "Helvetica Neue", "Arial", "DejaVu Sans"])
-        self.f_titulo = tkfont.Font(family=familia, size=20, weight="bold")
-        self.f_sub = tkfont.Font(family=familia, size=10)
-        self.f_normal = tkfont.Font(family=familia, size=10)
-        self.f_negrita = tkfont.Font(family=familia, size=10, weight="bold")
-        self.f_grande = tkfont.Font(family=familia, size=26, weight="bold")
-        self.f_peq = tkfont.Font(family=familia, size=9)
+        self.f_titulo = tkfont.Font(family=familia, size=24, weight="bold")
+        self.f_sub = tkfont.Font(family=familia, size=12)
+        self.f_normal = tkfont.Font(family=familia, size=13)
+        self.f_negrita = tkfont.Font(family=familia, size=13, weight="bold")
+        self.f_boton = tkfont.Font(family=familia, size=13, weight="bold")
+        self.f_grande = tkfont.Font(family=familia, size=32, weight="bold")
+        self.f_peq = tkfont.Font(family=familia, size=11)
+        self.f_insignia = tkfont.Font(family=familia, size=11, weight="bold")   # NUEVA (panel)
+        familia_combo = elegir_fuente(self, FUENTE_DESPLEGABLES)
+        self.f_combo = tkfont.Font(family=familia_combo, size=13)               # NUEVA
+
+        #fuentes del mapa
         self.f_mapa = tkfont.Font(family=familia, size=8)
         self.f_mapa_neg = tkfont.Font(family=familia, size=9, weight="bold")
         self.f_badge = tkfont.Font(family=familia, size=9, weight="bold")
@@ -132,7 +365,8 @@ class App(tk.Tk):
         s.configure("Error.TLabel", foreground=COLOR_DESTINO)
         s.configure("TCheckbutton", background=FONDO_PANEL)
         s.configure("TRadiobutton", background=FONDO_PANEL)
-        s.configure("TCombobox", padding=6, arrowsize=14)
+        s.configure("TCombobox", padding=self.px(10), arrowsize=self.px(20))
+        s.configure("TSpinbox", padding=self.px(8), arrowsize=self.px(18))
         s.map("TCombobox", fieldbackground=[("readonly", "white")],
               selectbackground=[("readonly", "white")],
               selectforeground=[("readonly", TEXTO)])
@@ -147,7 +381,7 @@ class App(tk.Tk):
 
     # ================================================================== panel
     def _construir_panel(self):
-        panel = ttk.Frame(self, padding=(self.px(22), self.px(16)), width=self.px(360))
+        panel = ttk.Frame(self, padding=(self.px(22), self.px(16)), width=self.px(480))
         panel.pack(side="left", fill="y")
         panel.pack_propagate(False)
         self.panel = panel
@@ -162,7 +396,7 @@ class App(tk.Tk):
         tk.Label(textos, text="Planificador de rutas con A*", font=self.f_sub,
                  fg=TEXTO_SUAVE, bg=FONDO_PANEL).pack(anchor="w")
 
-        ttk.Separator(panel).pack(fill="x", pady=10)
+        ttk.Separator(panel).pack(fill="x", pady=6)
 
         # --- origen / destino
         nombres = self.metro.nombres()
@@ -171,24 +405,23 @@ class App(tk.Tk):
         sel.columnconfigure(0, weight=1)
 
         ttk.Label(sel, text="ORIGEN", style="Seccion.TLabel").grid(row=0, column=0, sticky="w")
-        self.cb_origen = ttk.Combobox(sel, values=nombres, state="readonly", font=self.f_normal)
+        self.cb_origen = ComboRedondo(sel, nombres, self.f_combo, k=self.k, placeholder="Elegir estación")
         self.cb_origen.grid(row=1, column=0, sticky="ew", pady=(2, 8))
 
         ttk.Label(sel, text="DESTINO", style="Seccion.TLabel").grid(row=2, column=0, sticky="w")
-        self.cb_destino = ttk.Combobox(sel, values=nombres, state="readonly", font=self.f_normal)
+        self.cb_destino = ComboRedondo(sel, nombres, self.f_combo, k=self.k, placeholder="Elegir estación")
         self.cb_destino.grid(row=3, column=0, sticky="ew", pady=(2, 0))
 
-        ttk.Button(sel, text="⇅", width=3, style="Icono.TButton",
-                   command=self.intercambiar).grid(row=1, column=1, padx=(8, 0), pady=(2, 8))
-        ttk.Button(sel, text="✕", width=3, style="Icono.TButton",
-                   command=self.limpiar).grid(row=3, column=1, padx=(8, 0), pady=(2, 0))
+        BotonRedondo(sel, "⇅", self.intercambiar, self.f_boton, k=self.k,ancho_min=self.px(100)).grid(row=1, column=1, padx=(10, 0), pady=(2, 8))
+        BotonRedondo(sel, "Limpiar", self.limpiar, self.f_boton, k=self.k, bg="#E4E1DA", hover="#D4D0C6", fg=TEXTO, 
+                    ancho_min=self.px(100)).grid(row=3, column=1, padx=(10, 0), pady=(2, 0))
 
         for cb in (self.cb_origen, self.cb_destino):
             cb.bind("<<ComboboxSelected>>", lambda e: self._seleccion_cambiada())
 
         # --- salida (día y hora)
         ttk.Label(panel, text="CUÁNDO (HORA DE MONTERREY)", style="Seccion.TLabel").pack(
-            anchor="w", pady=(10, 0))
+            anchor="w", pady=(6, 0))
         fm = ttk.Frame(panel)
         fm.pack(fill="x", pady=(0, 2))
         self.modo_hora = tk.StringVar(value="salida")
@@ -198,35 +431,26 @@ class App(tk.Tk):
                         command=self._hora_cambiada).pack(side="left", padx=(16, 0))
         fs = ttk.Frame(panel)
         fs.pack(fill="x")
-        self.cb_dia = ttk.Combobox(fs, values=list(DIAS.values()), state="readonly",
-                                   width=15, font=self.f_normal)
+        self.cb_dia = ComboRedondo(fs, list(DIAS.values()), self.f_combo, k=self.k,
+                                   ancho=self.px(190), pady=7)
         self.cb_dia.pack(side="left")
         self.cb_dia.bind("<<ComboboxSelected>>", lambda e: self._hora_cambiada())
-        self.sp_hora = ttk.Spinbox(fs, values=[hhmm(m) for m in range(0, 24 * 60, 15)],
-                                   width=6, wrap=True, font=self.f_normal,
-                                   command=self._hora_cambiada)
-        self.sp_hora.pack(side="left", padx=6)
-        self.sp_hora.bind("<Return>", lambda e: self._hora_cambiada())
-        self.sp_hora.bind("<FocusOut>", lambda e: self._hora_cambiada())
-        ttk.Button(fs, text="Ahora", style="Peq.TButton", command=self._ahora).pack(side="left")
+        self.sp_hora = ComboRedondo(fs, [hhmm(m) for m in range(0, 24 * 60, 15)], self.f_combo,
+                                    k=self.k, ancho=self.px(110), pady=7)
+        self.sp_hora.pack(side="left", padx=8)
+        self.sp_hora.bind("<<ComboboxSelected>>", lambda e: self._hora_cambiada())
+        BotonRedondo(fs, "Ahora", self._ahora, self.f_normal, k=self.k, padx=14, pady=6).pack(side="left")
         self.lbl_periodo = ttk.Label(panel, text="", style="Pequeña.TLabel",
                                      wraplength=self.px(310), justify="left")
         self.lbl_periodo.pack(anchor="w", pady=(2, 0))
 
-        # --- preferencias
-        ttk.Label(panel, text="PREFERENCIAS", style="Seccion.TLabel").pack(anchor="w", pady=(10, 0))
-        self.penalizacion = tk.DoubleVar(value=0)
-        self.lbl_pen = ttk.Label(panel, text="")
-        self.lbl_pen.pack(anchor="w")
-        ttk.Scale(panel, from_=0, to=15, variable=self.penalizacion,
-                  command=lambda v: self._penalizacion_cambiada()).pack(fill="x", pady=(2, 0))
-        self._actualizar_lbl_pen()
-
         casillas = ttk.Frame(panel)
-        casillas.pack(fill="x", pady=(6, 0))
+        casillas.pack(fill="x", pady=(8, 0))
         self.modo_acc = tk.BooleanVar(value=False)
-        ttk.Checkbutton(casillas, text="♿ Movilidad reducida", variable=self.modo_acc,
-                        command=self._modo_acc_cambiado).pack(side="left")
+        self.btn_acc = BotonRedondo(casillas, "♿  Movilidad reducida", self._alternar_acc,
+                            self.f_boton, k=self.k, bg="#E4E1DA", hover="#D4D0C6",
+                            fg=TEXTO, padx=22, pady=8)
+        self.btn_acc.pack(anchor="w")
 
         # --- incidencias
         fi = ttk.Frame(panel)
@@ -238,9 +462,9 @@ class App(tk.Tk):
         self.lbl_inc.pack(side="left", anchor="w")
 
         self.lbl_error = ttk.Label(panel, text="", style="Error.TLabel", wraplength=self.px(310))
-        self.lbl_error.pack(anchor="w", pady=(4, 0))
+        self.lbl_error.pack(anchor="w", pady=(2, 0))
 
-        ttk.Separator(panel).pack(fill="x", pady=(4, 8))
+        ttk.Separator(panel).pack(fill="x", pady=(2, 4))
 
         # --- resultados (con barra de desplazamiento si no caben)
         cont = ttk.Frame(panel)
@@ -279,6 +503,14 @@ class App(tk.Tk):
             self.calcular()
         else:
             self.dibujar_mapa()
+
+    def _alternar_acc(self):
+        self.modo_acc.set(not self.modo_acc.get())
+        activo = self.modo_acc.get()
+        self.btn_acc.colorear(AZUL if activo else "#E4E1DA",
+                              AZUL_HOVER if activo else "#D4D0C6",
+                              "white" if activo else TEXTO)
+        self._modo_acc_cambiado()
 
     # ------------------------------------------------------------ hora
     def _ahora(self):
@@ -358,18 +590,6 @@ class App(tk.Tk):
         self.cortes.clear()
         self._incidencias_cambiadas()
 
-    def _actualizar_lbl_pen(self):
-        v = round(self.penalizacion.get())
-        self.lbl_pen.configure(text=f"Penalización por transbordo: {v} min")
-
-    def _penalizacion_cambiada(self):
-        v = round(self.penalizacion.get())
-        if v != self.penalizacion.get():
-            self.penalizacion.set(v)          # la barra avanza de minuto en minuto
-        self._actualizar_lbl_pen()
-        if self.resultado:
-            self.calcular()
-
     # ============================================================ resultados
     def _limpiar_resultados(self):
         for w in self.resultados.winfo_children():
@@ -395,11 +615,11 @@ class App(tk.Tk):
                  bg=FONDO_PANEL).pack(side="left")
         tk.Label(fila, text=" min", font=self.f_sub, fg=TEXTO_SUAVE,
                  bg=FONDO_PANEL).pack(side="left", anchor="s", pady=(0, 7))
-
         paradas = len(r.estaciones) - 1
-        ttk.Label(f, text=f"{fmt(r.km, 2)} km  ·  {paradas} paradas  ·  "
-                  f"{r.transbordos} transbordo{'s' if r.transbordos != 1 else ''}"
-                  ).pack(anchor="w")
+        tk.Label(fila, text=f"{fmt(r.km, 2)} km\n{paradas} paradas  ·  "
+                 f"{r.transbordos} transbordo{'s' if r.transbordos != 1 else ''}",
+                 font=self.f_peq, fg=TEXTO_SUAVE, bg=FONDO_PANEL,
+                 justify="left").pack(side="left", padx=(18, 0), anchor="s", pady=(0, 7))
         if r.salida is not None and r.llegada_pedida is not None:
             tk.Label(f, text=f"Sal como muy tarde a las {hhmm(r.salida.minuto)}",
                      font=self.f_negrita, fg=AZUL, bg=FONDO_PANEL).pack(anchor="w")
@@ -415,13 +635,10 @@ class App(tk.Tk):
                 ttk.Label(f, text="⚠ Llegarías después del cierre: puede que no haya tren "
                           "para todo el trayecto.", style="Error.TLabel",
                           wraplength=self.px(300)).pack(anchor="w")
-        if self.penalizacion.get() > 0 and r.transbordos:
-            ttk.Label(f, text=f"Coste A* con penalización: {fmt(r.coste)} min",
-                      style="Suave.TLabel").pack(anchor="w")
 
         ahorro = 100 * (1 - r.expandidos / dj.expandidos) if dj.expandidos else 0
         ttk.Label(f, text=f"Nodos expandidos: A* {r.expandidos} · Dijkstra {dj.expandidos}"
-                  f" (−{fmt(ahorro, 0)} %)", style="Pequeña.TLabel").pack(anchor="w", pady=(2, 10))
+                  f" (−{fmt(ahorro, 0)} %)", style="Pequeña.TLabel").pack(anchor="w", pady=(2, 6))
 
         if self.modo_acc.get():
             estado, avisos = self.metro.evaluar_accesibilidad(r)
@@ -433,14 +650,14 @@ class App(tk.Tk):
                          justify="left", anchor="w", wraplength=self.px(280)).pack(anchor="w", fill="x")
             tk.Frame(f, height=8, bg=FONDO_PANEL).pack()
 
-        ttk.Label(f, text="ITINERARIO", style="Seccion.TLabel").pack(anchor="w", pady=(0, 4))
+        ttk.Label(f, text="ITINERARIO", style="Seccion.TLabel").pack(anchor="w", pady=(0, 2))
         for t in r.itinerario:
             self._fila_itinerario(f, t)
         self.after_idle(self._ajustar_scroll)
 
     def _fila_itinerario(self, padre, t):
         fila = tk.Frame(padre, bg=FONDO_PANEL)
-        fila.pack(fill="x", pady=2)
+        fila.pack(fill="x", pady=1)
         if t.tipo == "viaje":
             tk.Label(fila, text=t.linea, font=self.f_badge, fg="white",
                      bg=COLORES[t.linea], width=3, pady=2).pack(side="left", anchor="n")
@@ -506,7 +723,7 @@ class App(tk.Tk):
             self._mostrar_vacio()
             self.dibujar_mapa()
             return
-        pen = round(self.penalizacion.get())
+        pen = 0
         opciones = {"accesible": self.modo_acc.get(), "salida": self._salida(),
                     "cerradas": self.cerradas, "cortes": list(self.cortes)}
         error = None

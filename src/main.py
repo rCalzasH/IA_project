@@ -11,6 +11,11 @@ def main():
             import ctypes
             ctypes.windll.shcore.SetProcessDpiAwareness(1)
         except Exception:
+           pass
+    elif sys.platform.startswith("linux"):
+        try:
+            app.attributes("-zoomed", True)   # maximizada, como "zoomed" en Windows
+        except Exception:
             pass
 
     json_path = Path(__file__).resolve().parent.parent / "stations.json"
